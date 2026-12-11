@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import AsyncGenerator, Callable
@@ -10,7 +11,6 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
-import orjson
 from aiohttp.client_exceptions import ClientResponseError
 
 from .api import API
@@ -109,7 +109,7 @@ class Channel:
                         if not received_data:
                             received_data = True
                             attempt = 0
-                        event = orjson.loads(data)
+                        event = json.loads(data)
                         if event["message"] == "keep-alive":
                             self._last_keep_alive = time.monotonic()
                             continue
