@@ -125,16 +125,21 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
   are kept.
   It also sets `Trackable.health_available`, so a renewed subscription is picked up on the next
   refresh.
-- `Trackable.health_available` is `None` until checked (no `async_fetch_status()` call has run
-  and no health event arrived), `True` when the last health overview request returned a response
-  (even an empty one) or a `health_overview` event arrived for the pet, and `False` when the API
-  answered 400 or 403 (tracker without health features, or inactive subscription). The flag only
-  changes on `async_fetch_status()` or when a health event arrives; a lapsed subscription is
+- `Trackable.health_available` is `None` until checked (no `async_fetch_status()` or
+  `async_refresh_health_overview()` call has run and no health event arrived), `True` when the
+  last health overview request returned a response (even an empty one) or a `health_overview`
+  event arrived for the pet, and `False` when the API answered 400 or 403 (tracker without
+  health features, or inactive subscription). The flag only changes on `async_fetch_status()`,
+  `async_refresh_health_overview()` or when a health event arrives; a lapsed subscription is
   noticed on the next refresh.
 - `async_refresh_pet_details()` re-requests the details of every cached trackable
   (sequentially with `fetch_delay` between pets), updates `Trackable.pet_details` and
   `status.pets[pet_id].weight`, and returns `client.status`. Fetches trackables first if
   none are cached. Raises `TractiveError` or `UnauthorizedError` like other fetchers.
+- `async_refresh_health_overview()` re-requests only the health overview of every cached
+  trackable (sequentially with `fetch_delay` between pets), updates `status.pets` and
+  `Trackable.health_available` like `async_fetch_status()`, and returns `client.status`.
+  Fetches trackables first if none are cached.
 - `client.status` is a `TractiveStatus` with `trackers: dict[str, TrackerStatus]` and
   `pets: dict[str, PetStatus]`, keyed by tracker ID and pet ID.
   - `TrackerStatus`: `battery_level`, `tracker_state`, `battery_charging`, `power_saving`,
@@ -151,9 +156,11 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
 - `listen()` consumes events and updates `client.status` until cancelled. The Tractive API
   does not push pet profile changes (a weight edited in the app produces no event), so while
   `listen()` runs, pet details are refreshed via `async_refresh_pet_details()` every 30 minutes
-  (`PET_DETAILS_REFRESH_INTERVAL`, 1800 seconds), counted from the last fetch
-  (`async_fetch_trackables()` / `async_refresh_pet_details()`) or from the start of `listen()`,
-  whichever is later. The update listener is called with `None` after a successful refresh. A
+  (`PET_DETAILS_REFRESH_INTERVAL`, 1800 seconds), and the health overview is refreshed via
+  `async_refresh_health_overview()` in the same run (Tractive may no longer push it). The
+  interval is counted from the last fetch (`async_fetch_trackables()` /
+  `async_refresh_pet_details()`) or from the start of `listen()`, whichever is later. The
+  update listener is called with `None` after both refreshes succeed. A
   `TractiveError` during refresh is logged as a warning, previous values are kept, the cached
   trackables are dropped so the next refresh fetches them again, and the attempt counts toward
   the interval; `UnauthorizedError` stops listening. Run it as a task and cancel it to stop.

@@ -82,7 +82,7 @@ class Tractive:
         """Consume real-time events and keep ``status`` up to date."""
         tasks = {
             asyncio.create_task(self._listen_channel()),
-            asyncio.create_task(self._refresh_pet_details_periodically()),
+            asyncio.create_task(self._refresh_periodically()),
         }
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -119,8 +119,8 @@ class Tractive:
                 self._notify(exc)
                 await asyncio.sleep(RECONNECT_INTERVAL)
 
-    async def _refresh_pet_details_periodically(self) -> None:
-        """Refresh the pet details every interval until an ``UnauthorizedError``."""
+    async def _refresh_periodically(self) -> None:
+        """Refresh pet details and health overview every interval until unauthorized."""
         started = time.monotonic()
         while True:
             last = max(started, self._pet_details_fetched or started)
@@ -133,15 +133,20 @@ class Tractive:
             self._pet_details_fetched = time.monotonic()
             try:
                 await self.async_refresh_pet_details()
+                if self._fetch_delay:
+                    await asyncio.sleep(self._fetch_delay)
+                await self.async_refresh_health_overview()
             except UnauthorizedError as exc:
                 self._notify(exc)
                 return
             except TractiveError as err:
-                _LOGGER.warning("Failed to refresh pet details: %s", err)
+                _LOGGER.warning(
+                    "Failed to refresh pet details and health overview: %s", err
+                )
                 # A pet may have been removed; re-fetch the trackables next time.
                 self._trackables = None
             except Exception:  # keep the channel alive, retry next interval
-                _LOGGER.exception("Failed to refresh pet details")
+                _LOGGER.exception("Failed to refresh pet details and health overview")
             else:
                 self._notify(None)
 
@@ -224,6 +229,15 @@ class Tractive:
         self._pet_details_fetched = time.monotonic()
         return trackables
 
+    async def _fetch_health(self, trackable: Trackable) -> None:
+        """Fetch the health overview and apply it to the status."""
+        health = await self.trackable_object(trackable.pet_id).health_overview()
+        trackable.health_available = health is not None
+        if health:
+            update_pet_from_health_overview(
+                self.status.pets.setdefault(trackable.pet_id, PetStatus()), health
+            )
+
     async def async_fetch_status(self) -> TractiveStatus:
         """Refresh ``status`` of every trackable via REST."""
         if self._trackables is None:
@@ -242,18 +256,25 @@ class Tractive:
                 trackable.tracker_details = tracker_details
             hw_info = await tracker.hw_info()
             pos_report = await tracker.pos_report()
-            health = await self.trackable_object(trackable.pet_id).health_overview()
-            trackable.health_available = health is not None
+            await self._fetch_health(trackable)
             update_tracker_from_rest(
                 self.status.trackers.setdefault(trackable.tracker_id, TrackerStatus()),
                 tracker_details,
                 hw_info,
                 pos_report,
             )
-            if health:
-                update_pet_from_health_overview(
-                    self.status.pets.setdefault(trackable.pet_id, PetStatus()), health
-                )
+        return self.status
+
+    async def async_refresh_health_overview(self) -> TractiveStatus:
+        """Refresh the health overview of every trackable via REST."""
+        if self._trackables is None:
+            await self.async_fetch_trackables()
+            if self._fetch_delay:
+                await asyncio.sleep(self._fetch_delay)
+        for index, trackable in enumerate(self._trackables or []):
+            if index and self._fetch_delay:
+                await asyncio.sleep(self._fetch_delay)
+            await self._fetch_health(trackable)
         return self.status
 
     async def async_refresh_pet_details(self) -> TractiveStatus:

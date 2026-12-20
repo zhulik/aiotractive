@@ -146,7 +146,7 @@ def idle_refresh(client: Tractive) -> Iterator[None]:
     async def idle() -> None:
         await asyncio.Event().wait()
 
-    with patch.object(client, "_refresh_pet_details_periodically", idle):
+    with patch.object(client, "_refresh_periodically", idle):
         yield
 
 
@@ -773,6 +773,7 @@ async def test_listen_refreshes_pet_details_periodically(
     client.subscribe_updates(listener)
     error = UnauthorizedError("bye")
     client.async_refresh_pet_details = AsyncMock(side_effect=[None, error])
+    client.async_refresh_health_overview = AsyncMock()
 
     with patch("aiotractive.tractive.Channel", mock_channel(wait_forever())):
         await client.listen()
@@ -782,6 +783,7 @@ async def test_listen_refreshes_pet_details_periodically(
         PET_DETAILS_REFRESH_INTERVAL,
     ]
     assert client.async_refresh_pet_details.await_count == 2
+    client.async_refresh_health_overview.assert_awaited_once_with()
     assert [c.args for c in listener.call_args_list] == [(None,), (error,)]
     assert client._pet_details_fetched == now[0]
     assert asyncio.all_tasks() == {asyncio.current_task()}
@@ -817,10 +819,15 @@ async def test_listen_manual_fetch_postpones_refresh(
         (
             TractiveError("boom"),
             logging.WARNING,
-            "Failed to refresh pet details: boom",
+            "Failed to refresh pet details and health overview: boom",
             True,
         ),
-        (KeyError("_id"), logging.ERROR, "Failed to refresh pet details", False),
+        (
+            KeyError("_id"),
+            logging.ERROR,
+            "Failed to refresh pet details and health overview",
+            False,
+        ),
     ],
 )
 async def test_listen_refresh_error_is_logged(
@@ -839,6 +846,7 @@ async def test_listen_refresh_error_is_logged(
     client.subscribe_updates(listener)
     error = UnauthorizedError("bye")
     client.async_refresh_pet_details = AsyncMock(side_effect=[raised, error])
+    client.async_refresh_health_overview = AsyncMock()
 
     with patch("aiotractive.tractive.Channel", mock_channel(wait_forever())):
         await client.listen()
@@ -848,10 +856,35 @@ async def test_listen_refresh_error_is_logged(
         PET_DETAILS_REFRESH_INTERVAL,
     ]
     assert client.async_refresh_pet_details.await_count == 2
+    client.async_refresh_health_overview.assert_not_awaited()
     assert [c.args for c in listener.call_args_list] == [(error,)]
     assert client._pet_details_fetched == now[0]
     assert any(r.levelno == level and r.getMessage() == message for r in caplog.records)
     assert (client._trackables is None) is trackables_dropped
+
+
+async def test_listen_health_refresh_error_skips_notify(
+    client: Tractive, fake_time: tuple[list[float], AsyncMock]
+) -> None:
+    """Test that a failed health refresh is not reported as a successful update."""
+    _, sleep = fake_time
+    client._fetch_delay = 2.0
+    listener = MagicMock()
+    client.subscribe_updates(listener)
+    error = UnauthorizedError("bye")
+    client.async_refresh_pet_details = AsyncMock(side_effect=[None, error])
+    client.async_refresh_health_overview = AsyncMock(side_effect=TractiveError("boom"))
+
+    with patch("aiotractive.tractive.Channel", mock_channel(wait_forever())):
+        await client.listen()
+
+    assert [c.args[0] for c in sleep.await_args_list] == [
+        PET_DETAILS_REFRESH_INTERVAL,
+        2.0,
+        PET_DETAILS_REFRESH_INTERVAL - 2.0,  # the delay counts toward the interval
+    ]
+    assert [c.args for c in listener.call_args_list] == [(error,)]
+    assert client._trackables is None
 
 
 async def test_listen_task_error_cancels_other_task(client: Tractive) -> None:
@@ -861,7 +894,7 @@ async def test_listen_task_error_cancels_other_task(client: Tractive) -> None:
         raise RuntimeError("boom")
 
     with (
-        patch.object(client, "_refresh_pet_details_periodically", fail),
+        patch.object(client, "_refresh_periodically", fail),
         patch("aiotractive.tractive.Channel", mock_channel(wait_forever())),
         pytest.raises(RuntimeError, match="boom"),
     ):
@@ -1178,6 +1211,83 @@ def make_trackable(pet_id: str) -> Trackable:
         pet_details={"_id": pet_id, "details": {"name": "Old", "weight": 1}},
         tracker_details={"_id": "device_id_123"},
     )
+
+
+async def test_refresh_health_overview(client: Tractive) -> None:
+    """Test that the refresh updates the pet status and the availability flag."""
+    trackable = make_trackable(PET_ID)
+    client._trackables = [trackable]
+    client._api.request = mock_request(
+        {"pet/pet_id_123/health/overview": load_fixture("health_overview")}
+    )
+
+    status = await client.async_refresh_health_overview()
+
+    assert status is client.status
+    assert status.pets[PET_ID] == FULL_PET_STATUS
+    assert trackable.health_available is True
+
+
+async def test_refresh_health_overview_unavailable_keeps_values(
+    client: Tractive,
+) -> None:
+    """Test that a missing health overview flags it unavailable, keeping values."""
+    trackable = make_trackable(PET_ID)
+    client._trackables = [trackable]
+    client.status.pets[PET_ID] = dataclasses.replace(FULL_PET_STATUS)
+    client._api.request = mock_request(
+        {"pet/pet_id_123/health/overview": BadRequestError()}
+    )
+
+    await client.async_refresh_health_overview()
+
+    assert client.status.pets[PET_ID] == FULL_PET_STATUS
+    assert trackable.health_available is False
+
+
+async def test_refresh_health_overview_fetches_trackables_first(
+    client: Tractive,
+) -> None:
+    """Test that without cached trackables they are fetched, then the delay applies."""
+    client._fetch_delay = 2.0
+    trackable = make_trackable(PET_ID)
+
+    async def fetch_trackables() -> list[Trackable]:
+        client._trackables = [trackable]
+        return client._trackables
+
+    client.async_fetch_trackables = AsyncMock(side_effect=fetch_trackables)
+    client._api.request = mock_request(
+        {"pet/pet_id_123/health/overview": load_fixture("health_overview")}
+    )
+
+    with patch("aiotractive.tractive.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        await client.async_refresh_health_overview()
+
+    client.async_fetch_trackables.assert_awaited_once_with()
+    sleep.assert_awaited_once_with(2.0)
+    assert client.status.pets[PET_ID] == FULL_PET_STATUS
+
+
+async def test_refresh_health_overview_delay(client: Tractive) -> None:
+    """Test that health overviews are requested sequentially with the fetch delay."""
+    client._trackables = [make_trackable(PET_ID), make_trackable("pet_2")]
+    client._api.request = mock_request(
+        {
+            "pet/pet_id_123/health/overview": load_fixture("health_overview"),
+            "pet/pet_2/health/overview": {},
+        }
+    )
+    client._fetch_delay = 2.0
+
+    with patch("aiotractive.tractive.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        await client.async_refresh_health_overview()
+
+    sleep.assert_awaited_once_with(2.0)
+    assert [c.args[0] for c in client._api.request.await_args_list] == [
+        "pet/pet_id_123/health/overview",
+        "pet/pet_2/health/overview",
+    ]
 
 
 async def test_refresh_pet_details(client: Tractive) -> None:
