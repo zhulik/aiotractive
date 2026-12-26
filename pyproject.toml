@@ -29,13 +29,13 @@ urls = { Homepage = "https://github.com/zhulik/aiotractive" }
 [dependency-groups]
 dev = [
     "aiointercept==1.0.0",
-    "prek==0.6.1",
+    "prek==0.6.2",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "pytest-cov==7.1.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
     "twine>=6.0.0",
-    "ty==1.4.0",
+    "ty==1.5.0",
 ]
 
 [tool.setuptools.packages.find]
