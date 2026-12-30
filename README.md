@@ -90,20 +90,10 @@ The client can keep a typed, merged status of every tracker and pet, filled from
 current by the event channel.
 
 ```python
-async with Tractive("email", "password", fetch_delay=2.0) as client:
+async with Tractive("email", "password") as client:
     trackables = await client.async_fetch_trackables()  # pets with an owned tracker
     for trackable in trackables:
         print(trackable.name, trackable.pet_id, trackable.tracker_id)
-
-    # Refresh via REST, returns client.status
-    status = await client.async_fetch_status()
-    tracker_status = status.trackers[trackables[0].tracker_id]
-    print(tracker_status.battery_level, tracker_status.latitude)
-
-    # Create health sensors/UI only for pets with health data
-    for trackable in trackables:
-        if trackable.health_available is True:
-            ...
 
     def on_update(error: Exception | None) -> None:
         if error is None:
@@ -113,6 +103,16 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
 
     client.subscribe_updates(on_update)
     listener = asyncio.create_task(client.listen())
+
+    # Waits up to 10 s for the channel; REST only for what it did not deliver
+    status = await client.async_fetch_status(channel_timeout=10)
+    tracker_status = status.trackers[trackables[0].tracker_id]
+    print(tracker_status.battery_level, tracker_status.latitude)
+
+    # Create health sensors/UI only for pets with health data
+    for trackable in trackables:
+        if trackable.health_available is True:
+            ...
     ...
     listener.cancel()
 ```
@@ -120,9 +120,21 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
 - `async_fetch_trackables()` returns a list of `Trackable` (`pet_id`, `tracker_id`, `pet_details`,
   `tracker_details`, `name`, `weight` in grams) and caches it. Pets without a tracker and shared
   trackers (no details) are skipped; a tracker without an `_id` raises `TractiveError`.
-- `async_fetch_status()` refreshes every trackable via REST (fetching trackables first if
-  needed) and returns `client.status`. Values are merged, so switch states received from events
-  are kept.
+- `async_fetch_status(channel_timeout=0)` refreshes every trackable (fetching trackables first
+  if needed) and returns `client.status`. Values are merged, so switch states received from
+  events are kept. The hardware report (battery, power saving zone) and the position report are
+  requested via REST only for trackers whose hardware or position the event channel has not
+  delivered since its last (re)connect; while the channel retries internally, the data it
+  delivered last still counts as current until it reconnects or gives up. Where the channel
+  delivered hardware (also while the REST requests were waiting), tracker state, charging state
+  and power saving (derived from `state_reason`) are not taken from the tracker details either,
+  as the channel pushes every state change. The health overview is always requested via REST.
+  With `channel_timeout > 0` the call first waits up to that many seconds until the channel
+  has delivered both for every tracker. Recommended order:
+  `async_fetch_trackables()`, start `listen()`, then `async_fetch_status(channel_timeout=10)`:
+  the channel sends the state of every tracker right after connecting, which saves two REST
+  requests per tracker. Without a running `listen()` a positive timeout is simply waited out
+  before falling back to REST.
   It also sets `Trackable.health_available`, so a renewed subscription is picked up on the next
   refresh.
 - `Trackable.health_available` is `None` until checked (no `async_fetch_status()` call has run
@@ -132,7 +144,7 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
   changes on `async_fetch_status()` or when a health event arrives; a lapsed subscription is
   noticed on the next refresh.
 - `async_refresh_pet_details()` re-requests the details of every cached trackable
-  (sequentially with `fetch_delay` between pets), updates `Trackable.pet_details` and
+  (sequentially), updates `Trackable.pet_details` and
   `status.pets[pet_id].weight`, and returns `client.status`. Fetches trackables first if
   none are cached. Raises `TractiveError` or `UnauthorizedError` like other fetchers.
 - `client.status` is a `TractiveStatus` with `trackers: dict[str, TrackerStatus]` and
@@ -157,8 +169,16 @@ async with Tractive("email", "password", fetch_delay=2.0) as client:
   `TractiveError` during refresh is logged as a warning, previous values are kept, the cached
   trackables are dropped so the next refresh fetches them again, and the attempt counts toward
   the interval; `UnauthorizedError` stops listening. Run it as a task and cancel it to stop.
-- `fetch_delay` (default `2.0` seconds) is the pause between the REST requests of consecutive
-  trackables, to avoid HTTP 429 (too many requests) responses.
+- To avoid HTTP 429 (too many requests) responses, requests to `graph.tractive.com` pass a
+  client-side token bucket: `rate_limit_burst` requests (default `10`) can go at once, then one
+  every `rate_limit_interval` seconds (default `6.0`). Both are keyword arguments of `Tractive`
+  (and `API`); a non-positive `rate_limit_burst` or `rate_limit_interval` disables the
+  limiter. The bucket is drained after a 429. The health overview host
+  (`aps-api.tractive.com`) is not limited.
+- A request answered with 429 is retried after the `Retry-After` delay when the server sends
+  one, otherwise after the `retry_delay` backoff, which starts at 12 seconds; either delay,
+  including one returned by a custom `retry_delay`, is capped at 60 seconds. `retry_delay` also
+  paces the event channel's reconnect attempts; there a custom `retry_delay` is used as is.
 - Events without a known message type or `tracker_id` are ignored and logged at debug level
   (`Ignoring event ...`). Supported events and the bodies of REST responses are logged at
   debug level by the `aiotractive.tractive` and `aiotractive.api` loggers.

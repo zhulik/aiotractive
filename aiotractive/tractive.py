@@ -7,7 +7,6 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
-from functools import partial
 from types import TracebackType
 from typing import Any, Self
 
@@ -33,6 +32,8 @@ _LOGGER = logging.getLogger(__name__)
 
 RECONNECT_INTERVAL = 10
 PET_DETAILS_REFRESH_INTERVAL = 30 * 60  # seconds
+# Tracker details fields that the channel pushes on every change.
+_CHANNEL_STATE_KEYS = frozenset({"state", "state_reason", "charging_state"})
 
 
 def _is_new(cache: dict[str, float], tracker_id: str, timestamp: float | None) -> bool:
@@ -49,18 +50,17 @@ class Tractive:
     def __init__(
         self,
         *args: Any,  # noqa: ANN401
-        fetch_delay: float = 2.0,
         **kwargs: Any,  # noqa: ANN401
     ) -> None:
         """Initialize the client."""
         self._api = API(*args, **kwargs)
-        self._fetch_delay = fetch_delay
         self.status: TractiveStatus = TractiveStatus()
         self._trackables: list[Trackable] | None = None
         self._details_fresh = False
         self._pet_details_fetched: float | None = None
         self._last_hw_time: dict[str, float] = {}
         self._last_pos_time: dict[str, float] = {}
+        self._tracker_event = asyncio.Event()
         self._update_listener: Callable[[Exception | None], None] | None = None
 
     def subscribe_updates(
@@ -97,27 +97,44 @@ class Tractive:
     async def _listen_channel(self) -> None:
         """Consume channel events until an ``UnauthorizedError``."""
         while True:
-            self._last_hw_time.clear()
-            self._last_pos_time.clear()
             try:
-                channel = Channel(self._api, on_connected=partial(self._notify, None))
-                async with contextlib.aclosing(channel.listen()) as events:
-                    async for event in events:
-                        try:
-                            self._update_status(event)
-                        except (KeyError, TypeError, AttributeError, ValueError) as err:
-                            # The event may contain the pet position; log it
-                            # only at debug level.
-                            _LOGGER.warning("Ignoring malformed event: %s", err)
-                            _LOGGER.debug("Malformed event: %s", event)
-                            continue
-                        self._notify(None)
+                channel = Channel(self._api, on_connected=self._on_channel_connected)
+                try:
+                    async with contextlib.aclosing(channel.listen()) as events:
+                        async for event in events:
+                            try:
+                                self._update_status(event)
+                            except (
+                                KeyError,
+                                TypeError,
+                                AttributeError,
+                                ValueError,
+                            ) as err:
+                                # The event may contain the pet position; log it
+                                # only at debug level.
+                                _LOGGER.warning("Ignoring malformed event: %s", err)
+                                _LOGGER.debug("Malformed event: %s", event)
+                                continue
+                            self._notify(None)
+                finally:
+                    # Channel data counts only from the last (re)connect; while the
+                    # channel retries internally it stays current until then, but
+                    # once the channel gives up, REST must take over again.
+                    self._last_hw_time.clear()
+                    self._last_pos_time.clear()
             except UnauthorizedError as exc:
                 self._notify(exc)
                 return
             except Exception as exc:  # noqa: BLE001 - any other error is transient, reconnect
                 self._notify(exc)
                 await asyncio.sleep(RECONNECT_INTERVAL)
+
+    def _on_channel_connected(self) -> None:
+        """Forget the data of the previous connection and notify."""
+        # The channel resends the state of every tracker after connecting.
+        self._last_hw_time.clear()
+        self._last_pos_time.clear()
+        self._notify(None)
 
     async def _refresh_pet_details_periodically(self) -> None:
         """Refresh the pet details every interval until an ``UnauthorizedError``."""
@@ -180,6 +197,7 @@ class Tractive:
         if _is_new(self._last_pos_time, tracker_id, pos_time):
             update_tracker_position(status, event)
         update_tracker_switches(status, event)
+        self._tracker_event.set()
 
     def _apply_pet_details(self, trackable: Trackable) -> None:
         """Copy the pet weight from the cached details to the status."""
@@ -190,9 +208,7 @@ class Tractive:
     async def async_fetch_trackables(self) -> list[Trackable]:
         """Fetch the pets that have a tracker assigned, with their details."""
         trackables: list[Trackable] = []
-        for index, obj in enumerate(await self.trackable_objects()):
-            if index and self._fetch_delay:
-                await asyncio.sleep(self._fetch_delay)
+        for obj in await self.trackable_objects():
             data = await obj.details()
             if not (device_id := data.get("device_id")):
                 _LOGGER.info(
@@ -224,28 +240,62 @@ class Tractive:
         self._pet_details_fetched = time.monotonic()
         return trackables
 
-    async def async_fetch_status(self) -> TractiveStatus:
-        """Refresh ``status`` of every trackable via REST."""
+    def _channel_has_all_trackers(self) -> bool:
+        """Return whether the channel delivered hardware and position for all."""
+        return all(
+            t.tracker_id in self._last_hw_time and t.tracker_id in self._last_pos_time
+            for t in self._trackables or []
+        )
+
+    async def async_fetch_status(self, *, channel_timeout: float = 0) -> TractiveStatus:
+        """Refresh ``status`` of every trackable, via REST where the channel cannot.
+
+        Recommended order: ``async_fetch_trackables()``, start ``listen()``, then
+        ``async_fetch_status(channel_timeout=10)``. Hardware and position reports
+        already delivered by the channel are not requested via REST; without a
+        running ``listen()`` a positive timeout is waited out before falling back.
+        """
         if self._trackables is None:
             await self.async_fetch_trackables()
-            if self._fetch_delay:
-                await asyncio.sleep(self._fetch_delay)
+        if channel_timeout > 0:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(channel_timeout):
+                    while True:
+                        self._tracker_event.clear()
+                        if self._channel_has_all_trackers():
+                            break
+                        await self._tracker_event.wait()
         reuse_details, self._details_fresh = self._details_fresh, False
-        for index, trackable in enumerate(self._trackables or []):
-            if index and self._fetch_delay:
-                await asyncio.sleep(self._fetch_delay)
+        for trackable in self._trackables or []:
+            tracker_id = trackable.tracker_id
             tracker = self.tracker(trackable.tracker_id)
             if reuse_details:
                 tracker_details = trackable.tracker_details
             else:
                 tracker_details = await tracker.details()
                 trackable.tracker_details = tracker_details
-            hw_info = await tracker.hw_info()
-            pos_report = await tracker.pos_report()
+            hw_info = (
+                {} if tracker_id in self._last_hw_time else await tracker.hw_info()
+            )
+            pos_report = (
+                {} if tracker_id in self._last_pos_time else await tracker.pos_report()
+            )
             health = await self.trackable_object(trackable.pet_id).health_overview()
             trackable.health_available = health is not None
+            # Re-check: the channel may have delivered while the requests waited.
+            if tracker_id in self._last_pos_time:
+                pos_report = {}
+            if tracker_id in self._last_hw_time:
+                hw_info = {}
+                # The channel pushes every state change, so its state is at
+                # least as recent as the details.
+                tracker_details = {
+                    k: v
+                    for k, v in tracker_details.items()
+                    if k not in _CHANNEL_STATE_KEYS
+                }
             update_tracker_from_rest(
-                self.status.trackers.setdefault(trackable.tracker_id, TrackerStatus()),
+                self.status.trackers.setdefault(tracker_id, TrackerStatus()),
                 tracker_details,
                 hw_info,
                 pos_report,
@@ -261,9 +311,7 @@ class Tractive:
         if self._trackables is None:
             await self.async_fetch_trackables()
             return self.status
-        for index, trackable in enumerate(self._trackables):
-            if index and self._fetch_delay:
-                await asyncio.sleep(self._fetch_delay)
+        for trackable in self._trackables:
             data = await self.trackable_object(trackable.pet_id).details()
             if not isinstance(data, dict) or not isinstance(data.get("details"), dict):
                 msg = f"Tractive API returns incomplete data for pet {trackable.pet_id}"

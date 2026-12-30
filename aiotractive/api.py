@@ -7,6 +7,8 @@ import logging
 import random
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +27,71 @@ from .exceptions import (
 CLIENT_ID = "625e533dc3c3b41c28a669f0"
 
 _LOGGER = logging.getLogger(__name__)
+
+MAX_RETRY_DELAY = 60.0
+
+
+def _default_retry_delay(attempt: int) -> float:
+    """Return a randomized exponential backoff delay for the attempt."""
+    # 12 s refills two tokens of the server's bucket (1 per 6 s), so one is
+    # still left for the request after the retry.
+    return min(MAX_RETRY_DELAY, random.uniform(12.0, 12.0 * (2**attempt - 1)))  # noqa: S311
+
+
+def _parse_retry_after(value: str | None) -> float | None:
+    """Return the Retry-After delay in seconds, None if absent or invalid."""
+    if value is None:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=UTC)
+        delay = (date - datetime.now(UTC)).total_seconds()
+    return delay if delay >= 0 else None
+
+
+class TokenBucket:
+    """Client-side token bucket; a non-positive burst or interval disables it."""
+
+    def __init__(self, burst: int, interval: float) -> None:
+        """Initialize."""
+        self.burst = burst
+        self.interval = interval
+        self.tokens = float(burst)
+        self._updated = time.monotonic()
+        self._lock = asyncio.Lock()
+
+    def _refill(self) -> None:
+        """Add the tokens accrued since the last update."""
+        now = time.monotonic()
+        self.tokens = min(
+            self.burst, self.tokens + (now - self._updated) / self.interval
+        )
+        self._updated = now
+
+    async def acquire(self) -> None:
+        """Wait until a token is available and consume it."""
+        if self.burst <= 0 or self.interval <= 0:
+            return
+        # Holding the lock while sleeping serves waiters in order.
+        async with self._lock:
+            while True:
+                self._refill()
+                # Tolerate float rounding so waking a hair early cannot spin.
+                if self.tokens > 1 - 1e-9:
+                    self.tokens -= 1
+                    return
+                await asyncio.sleep((1 - self.tokens) * self.interval)
+
+    def drain(self) -> None:
+        """Drop all tokens, e.g. after the server rejected a request."""
+        self.tokens = 0.0
+        self._updated = time.monotonic()
 
 
 class API:
@@ -45,10 +112,9 @@ class API:
         timeout: int = DEFAULT_TIMEOUT,
         session: aiohttp.ClientSession | None = None,
         retry_count: int = 3,
-        retry_delay: Callable[[int], float] = lambda attempt: min(
-            60.0,
-            random.uniform(8.0, 8.0 * (2**attempt - 1)),  # noqa: S311
-        ),
+        retry_delay: Callable[[int], float] = _default_retry_delay,
+        rate_limit_burst: int = 10,
+        rate_limit_interval: float = 6.0,
     ) -> None:
         """Initialize."""
         self._login = login
@@ -68,6 +134,7 @@ class API:
 
         self.retry_count = retry_count
         self.retry_delay = retry_delay
+        self.rate_limiter = TokenBucket(rate_limit_burst, rate_limit_interval)
 
     async def user_id(self) -> str:
         """Get user ID."""
@@ -115,42 +182,61 @@ class API:
         """Perform request."""
         if TYPE_CHECKING:
             assert self.session is not None
-        async with self.session.request(
-            method,
-            base_url.join(URL(uri)).update_query(params),
-            json=data,
-            headers=await self.auth_headers(),
-            timeout=aiohttp.ClientTimeout(total=self._timeout),
-        ) as response:
-            _LOGGER.debug("Request %s, status: %s", response.url, response.status)
+        # Only the graph host was observed to rate limit; aps-api never did.
+        limited = base_url.host == self.API_URL.host
+        while True:
+            # Resolve auth first: the token request takes a token of its own.
+            headers = await self.auth_headers()
+            if limited:
+                await self.rate_limiter.acquire()
+            async with self.session.request(
+                method,
+                base_url.join(URL(uri)).update_query(params),
+                json=data,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=self._timeout),
+            ) as response:
+                _LOGGER.debug("Request %s, status: %s", response.url, response.status)
 
-            if (
-                response.status == HTTPStatus.TOO_MANY_REQUESTS
-                and attempt <= self.retry_count
-            ):
-                delay = self.retry_delay(attempt)
-                _LOGGER.info("Request limit exceeded, retrying in %s second", delay)
-                await asyncio.sleep(delay)
-                return await self.raw_request(
-                    uri,
-                    params,
-                    data,
-                    method,
-                    attempt=attempt + 1,
-                    base_url=base_url,
-                )
+                if response.status != HTTPStatus.TOO_MANY_REQUESTS:
+                    response.raise_for_status()
+                    if (
+                        "Content-Type" in response.headers
+                        and "application/json" in response.headers["Content-Type"]
+                    ):
+                        body = await response.json()
+                        _LOGGER.debug("Response %s: %s", response.url, body)
+                        return body
+                    return await response.read()
 
-            response.raise_for_status()
+                self._too_many_requests(response, drain=limited)
+                if attempt > self.retry_count:
+                    response.raise_for_status()
+                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            delay = min(
+                MAX_RETRY_DELAY,
+                self.retry_delay(attempt) if retry_after is None else retry_after,
+            )
+            _LOGGER.info("Request limit exceeded, retrying in %s second", delay)
+            await asyncio.sleep(delay)
+            attempt += 1
 
-            if (
-                "Content-Type" in response.headers
-                and "application/json" in response.headers["Content-Type"]
-            ):
-                body = await response.json()
-                _LOGGER.debug("Response %s: %s", response.url, body)
-                return body
-
-            return await response.read()
+    def _too_many_requests(
+        self, response: aiohttp.ClientResponse, *, drain: bool
+    ) -> None:
+        """Log the rate limit headers of a 429 and drain the limiter."""
+        _LOGGER.debug(
+            "Rate limit headers %s: %s",
+            response.url,
+            {
+                key: value
+                for key, value in response.headers.items()
+                if key.lower() == "retry-after"
+                or key.lower().startswith("x-ratelimit-")
+            },
+        )
+        if drain:
+            self.rate_limiter.drain()
 
     async def authenticate(self) -> dict[str, Any] | None:
         """Perform authentication."""
@@ -167,6 +253,7 @@ class API:
         if TYPE_CHECKING:
             assert self.session is not None
         try:
+            await self.rate_limiter.acquire()
             async with self.session.request(
                 "POST",
                 self.API_URL.join(URL(self.TOKEN_URI)),
@@ -178,6 +265,8 @@ class API:
                 headers=self.base_headers(),
                 timeout=aiohttp.ClientTimeout(total=self._timeout),
             ) as response:
+                if response.status == HTTPStatus.TOO_MANY_REQUESTS:
+                    self._too_many_requests(response, drain=True)
                 response.raise_for_status()
                 if (
                     "Content-Type" in response.headers
